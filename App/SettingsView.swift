@@ -138,6 +138,8 @@ struct SettingsPane: View {
                     Text(L10n.text("英语")).tag("en-US")
                     Text(L10n.text("中文（普通话）")).tag("zh-CN")
                     Text(L10n.text("粤语")).tag("zh-HK")
+                    Text(L10n.text("中英混合（普通话 + 英语）")).tag("zh-en")
+                    Text(L10n.text("中英混合（粤语 + 英语）")).tag("yue-en")
                 }
                 Text(L10n.text("录音保留麦克风原始输入，不额外放大音量或开启通话人声处理。本机转写需要系统支持所选语言，首次可能下载语言资源。"))
                     .font(.caption)

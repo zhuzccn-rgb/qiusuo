@@ -165,6 +165,8 @@
 "英语" = "English";
 "中文（普通话）" = "Chinese (Mandarin)";
 "粤语" = "Cantonese";
+"中英混合（普通话 + 英语）" = "Mixed Chinese & English (Mandarin + English)";
+"中英混合（粤语 + 英语）" = "Mixed Cantonese & English";
 "录音保留麦克风原始输入，不额外放大音量或开启通话人声处理。本机转写需要系统支持所选语言，首次可能下载语言资源。" = "Recordings preserve the raw microphone input without extra gain or voice processing. On-device transcription requires system support for the selected language; language assets may download on first use.";
 "权限" = "Permission";
 "已允许" = "Allowed";
@@ -219,7 +221,7 @@
 "转写 0:00 / %@" = "Transcribing 0:00 / %@";
 "正在下载听写模型（只需一次）…" = "Downloading the speech model (first use only)…";
 "未授权语音识别。请在系统设置 → 隐私与安全性 → 语音识别中允许「求索」。" = "Speech recognition is not authorized. Allow Askfor in System Settings → Privacy & Security → Speech Recognition.";
-"系统没有安装 %@ 的离线语音包。打开系统设置 → 键盘 → 听写，下载 English（United States）。" = "The offline speech assets for %@ are not installed. Download the appropriate language in System Settings → Keyboard → Dictation.";
+"系统没有安装 %@ 的离线语音包。请打开系统设置 → 键盘 → 听写，下载对应语言。" = "The offline speech assets for %@ are not installed. Download the corresponding language in System Settings → Keyboard → Dictation.";
 "没有识别到语音。请确认麦克风有声音后再转写。" = "No speech was recognized. Check that the recording contains audible speech.";
 "已停止转写。" = "Transcription stopped.";
 "系统唤醒" = "system wake";
