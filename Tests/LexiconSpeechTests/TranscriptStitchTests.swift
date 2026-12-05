@@ -63,4 +63,19 @@ final class TranscriptStitchTests: XCTestCase {
         )
         XCTAssertEqual(text, "[0:00] Hello class. Next idea.\n[12:04] After a pause.")
     }
+
+    func testJoinsCJKWithoutExtraSpacesAndSpacesAroundEnglish() {
+        var text = ""
+        text = TranscriptStitch.append(text, "今")
+        text = TranscriptStitch.append(text, "天")
+        text = TranscriptStitch.append(text, "学")
+        text = TranscriptStitch.append(text, "习")
+        text = TranscriptStitch.append(text, "Swift")
+        text = TranscriptStitch.append(text, "Concurrency")
+        text = TranscriptStitch.append(text, "的")
+        text = TranscriptStitch.append(text, "应")
+        text = TranscriptStitch.append(text, "用")
+        text = TranscriptStitch.append(text, "。")
+        XCTAssertEqual(text, "今天学习 Swift Concurrency 的应用。")
+    }
 }

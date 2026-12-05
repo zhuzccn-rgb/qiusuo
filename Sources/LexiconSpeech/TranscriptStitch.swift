@@ -29,10 +29,42 @@ public enum TranscriptStitch: Sendable {
         guard !piece.isEmpty else { return existing }
         if existing.isEmpty { return piece }
         if existing.hasSuffix(" ") || existing.hasSuffix("\n") { return existing + piece }
-        if let first = piece.first, ".,!?;:)]}%".contains(first) {
+        if let first = piece.first, ".,!?;:)]}%，。！？；：、）】》”’".contains(first) {
+            return existing + piece
+        }
+        if let last = existing.last, let first = piece.first,
+           shouldOmitSpace(between: last, and: first) {
             return existing + piece
         }
         return existing + " " + piece
+    }
+
+    private static func shouldOmitSpace(between left: Character, and right: Character) -> Bool {
+        let leftCJK = isCJK(left) || isCJKOpeningPunctuation(left)
+        let rightCJK = isCJK(right) || isCJKClosingOrPausePunctuation(right)
+        if isCJKOpeningPunctuation(left) { return true }
+        return leftCJK && rightCJK
+    }
+
+    public static func isCJK(_ character: Character) -> Bool {
+        character.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x4E00...0x9FFF, // CJK Unified Ideographs
+                 0x3400...0x4DBF, // CJK Extension A
+                 0xF900...0xFAFF: // CJK Compatibility Ideographs
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    private static func isCJKOpeningPunctuation(_ character: Character) -> Bool {
+        "（【《“‘".contains(character)
+    }
+
+    private static func isCJKClosingOrPausePunctuation(_ character: Character) -> Bool {
+        "，。！？；：、）】》”’".contains(character)
     }
 
     public static func paragraph(_ existing: String) -> String {

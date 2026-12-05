@@ -35,6 +35,7 @@ public final class SpeechEngine: ObservableObject {
     public func transcribe(
         file url: URL,
         localeIdentifier: String,
+        contextualStrings: [String] = [],
         onPartial: ((String, TimeInterval) -> Void)? = nil
     ) async throws -> String {
         let status = await requestAuthorization()
@@ -43,8 +44,14 @@ public final class SpeechEngine: ObservableObject {
         cancelFlag.reset()
         beginTranscribeActivity()
         await publish(busy: true, text: L10n.text("正在转写…"))
+        let cleanedContext = Self.normalizedContextualStrings(contextualStrings)
         do {
-            let text = try await transcribeFile(url, localeIdentifier: localeIdentifier, onPartial: onPartial)
+            let text = try await transcribeFile(
+                url,
+                localeIdentifier: localeIdentifier,
+                contextualStrings: cleanedContext,
+                onPartial: onPartial
+            )
             await finishSession()
             return text
         } catch {
@@ -53,9 +60,21 @@ public final class SpeechEngine: ObservableObject {
         }
     }
 
+    private static func normalizedContextualStrings(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in raw {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
+    }
+
     private func transcribeFile(
         _ url: URL,
         localeIdentifier: String,
+        contextualStrings: [String],
         onPartial: ((String, TimeInterval) -> Void)?
     ) async throws -> String {
         let reader: PCMReader
@@ -76,12 +95,14 @@ public final class SpeechEngine: ObservableObject {
                 url: url,
                 localeIdentifier: localeIdentifier,
                 duration: reader.duration,
+                contextualStrings: contextualStrings,
                 onPartial: onPartial
             )
         }
         return try await transcribeByUtterance(
             reader: reader,
             localeIdentifier: localeIdentifier,
+            contextualStrings: contextualStrings,
             onPartial: onPartial
         )
     }
@@ -89,6 +110,32 @@ public final class SpeechEngine: ObservableObject {
     private func transcribeByUtterance(
         reader: PCMReader,
         localeIdentifier: String,
+        contextualStrings: [String],
+        onPartial: ((String, TimeInterval) -> Void)?
+    ) async throws -> String {
+        switch SpeechLocaleSpec.parse(localeIdentifier) {
+        case .single(let singleLocale):
+            return try await transcribeSingleByUtterance(
+                reader: reader,
+                localeIdentifier: singleLocale,
+                contextualStrings: contextualStrings,
+                onPartial: onPartial
+            )
+        case .bilingual(let primary, let secondary):
+            return try await transcribeBilingualByUtterance(
+                reader: reader,
+                primaryLocale: primary,
+                secondaryLocale: secondary,
+                contextualStrings: contextualStrings,
+                onPartial: onPartial
+            )
+        }
+    }
+
+    private func transcribeSingleByUtterance(
+        reader: PCMReader,
+        localeIdentifier: String,
+        contextualStrings: [String],
         onPartial: ((String, TimeInterval) -> Void)?
     ) async throws -> String {
         let locales = Self.localeCandidates(preferred: localeIdentifier)
@@ -115,7 +162,8 @@ public final class SpeechEngine: ObservableObject {
                 let utterance = try await recognizeUtterance(
                     reader: reader,
                     at: cursor,
-                    localeIdentifier: locale
+                    localeIdentifier: locale,
+                    contextualStrings: contextualStrings
                 )
                 if utterance.text.isEmpty || utterance.seconds < 0.2 {
                     noSpeechStreak += 1
@@ -154,6 +202,76 @@ public final class SpeechEngine: ObservableObject {
         }
 
         let joined = parts.reduce("") { TranscriptStitch.append($0, $1) }
+        if cancelFlag.isOn {
+            if joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw SpeechEngineError.cancelled
+            }
+            return joined
+        }
+        guard !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SpeechEngineError.emptyResult
+        }
+        return joined
+    }
+
+    private func transcribeBilingualByUtterance(
+        reader: PCMReader,
+        primaryLocale: String,
+        secondaryLocale: String,
+        contextualStrings: [String],
+        onPartial: ((String, TimeInterval) -> Void)?
+    ) async throws -> String {
+        try await MainActor.run {
+            _ = try self.recognizer(for: primaryLocale)
+            _ = try self.recognizer(for: secondaryLocale)
+        }
+        var allPrimary: [TimedSpeechToken] = []
+        var allSecondary: [TimedSpeechToken] = []
+        var cursor: TimeInterval = 0
+        let total = Self.clock(reader.duration)
+
+        while cursor < reader.duration {
+            if cancelFlag.isOn { break }
+            let marked = cursor
+            await publish(busy: true, text: L10n.text("转写 \(Self.clock(cursor)) / \(total)"))
+            cursor = try UtteranceSilenceSkip.skipLeading(reader: reader, from: cursor)
+            if cursor >= reader.duration { break }
+            if cursor != marked {
+                await publish(busy: true, text: L10n.text("转写 \(Self.clock(cursor)) / \(total)"))
+            }
+
+            let primaryResult = try? await recognizeUtteranceResult(
+                reader: reader,
+                at: cursor,
+                localeIdentifier: primaryLocale,
+                contextualStrings: contextualStrings
+            )
+            let secondaryResult = try? await recognizeUtteranceResult(
+                reader: reader,
+                at: cursor,
+                localeIdentifier: secondaryLocale,
+                contextualStrings: contextualStrings
+            )
+
+            let pTokens = primaryResult?.tokens ?? []
+            let sTokens = secondaryResult?.tokens ?? []
+            let spanSeconds = max(primaryResult?.seconds ?? 0, secondaryResult?.seconds ?? 0)
+
+            if pTokens.isEmpty && sTokens.isEmpty || spanSeconds < 0.2 {
+                cursor += 1.6
+            } else {
+                allPrimary.append(contentsOf: pTokens)
+                allSecondary.append(contentsOf: sTokens)
+                let merged = BilingualTranscriptMerger.merge(primary: allPrimary, secondary: allSecondary)
+                let rendered = BilingualTranscriptMerger.render(merged)
+                onPartial?(rendered, cursor + spanSeconds)
+                cursor += max(spanSeconds - 0.12, 0.35)
+            }
+            if cursor <= marked { cursor = marked + 0.35 }
+        }
+
+        let merged = BilingualTranscriptMerger.merge(primary: allPrimary, secondary: allSecondary)
+        let joined = BilingualTranscriptMerger.render(merged)
         if cancelFlag.isOn {
             if joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw SpeechEngineError.cancelled
@@ -218,8 +336,32 @@ public final class SpeechEngine: ObservableObject {
         url: URL,
         localeIdentifier: String,
         duration: TimeInterval,
+        contextualStrings: [String],
         onPartial: ((String, TimeInterval) -> Void)?
     ) async throws -> String {
+        switch SpeechLocaleSpec.parse(localeIdentifier) {
+        case .single(let singleLocale):
+            return try await transcribeSingleWithAnalyzer(
+                url: url,
+                localeIdentifier: singleLocale,
+                duration: duration,
+                contextualStrings: contextualStrings,
+                onPartial: onPartial
+            )
+        case .bilingual(let primary, let secondary):
+            return try await transcribeBilingualWithAnalyzer(
+                url: url,
+                primaryLocaleIdentifier: primary,
+                secondaryLocaleIdentifier: secondary,
+                duration: duration,
+                contextualStrings: contextualStrings,
+                onPartial: onPartial
+            )
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private func resolveSupportedLocale(for localeIdentifier: String) async throws -> Locale {
         let requested = Locale(identifier: localeIdentifier)
         let locale = await SpeechTranscriber.supportedLocale(equivalentTo: requested) ?? requested
         let supported = await SpeechTranscriber.supportedLocales
@@ -227,6 +369,18 @@ public final class SpeechEngine: ObservableObject {
         guard supportedIDs.contains(locale.identifier(.bcp47)) || supportedIDs.contains(requested.identifier(.bcp47)) else {
             throw SpeechEngineError.localeUnavailable(localeIdentifier)
         }
+        return locale
+    }
+
+    @available(macOS 26.0, *)
+    private func transcribeSingleWithAnalyzer(
+        url: URL,
+        localeIdentifier: String,
+        duration: TimeInterval,
+        contextualStrings: [String],
+        onPartial: ((String, TimeInterval) -> Void)?
+    ) async throws -> String {
+        let locale = try await resolveSupportedLocale(for: localeIdentifier)
 
         let transcriber = SpeechTranscriber(
             locale: locale,
@@ -234,12 +388,13 @@ public final class SpeechEngine: ObservableObject {
             reportingOptions: [],
             attributeOptions: [.audioTimeRange]
         )
-        try await ensureAnalyzerAssets(for: transcriber)
+        try await ensureAnalyzerAssets(for: [transcriber])
         if cancelFlag.isOn { throw SpeechEngineError.cancelled }
 
         let file = try AVAudioFile(forReading: url)
         // 2b stays off until a same-file A/B shows Analyzer+SpeechDetector is not worse.
         let analyzer = try await makeAnalyzer(transcriber: transcriber)
+        await applyContextualStrings(contextualStrings, to: analyzer)
         let total = Self.clock(duration)
         await publish(busy: true, text: L10n.text("转写 0:00 / \(total)"))
 
@@ -313,6 +468,128 @@ public final class SpeechEngine: ObservableObject {
     private static let attachSpeechDetectorToAnalyzer = false
 
     @available(macOS 26.0, *)
+    private func transcribeBilingualWithAnalyzer(
+        url: URL,
+        primaryLocaleIdentifier: String,
+        secondaryLocaleIdentifier: String,
+        duration: TimeInterval,
+        contextualStrings: [String],
+        onPartial: ((String, TimeInterval) -> Void)?
+    ) async throws -> String {
+        let primaryLocale = try await resolveSupportedLocale(for: primaryLocaleIdentifier)
+        let secondaryLocale = try await resolveSupportedLocale(for: secondaryLocaleIdentifier)
+
+        let attributes: Set<SpeechTranscriber.ResultAttributeOption> = [.audioTimeRange, .transcriptionConfidence]
+        let primaryTranscriber = SpeechTranscriber(
+            locale: primaryLocale,
+            transcriptionOptions: [.etiquetteReplacements],
+            reportingOptions: [],
+            attributeOptions: attributes
+        )
+        let secondaryTranscriber = SpeechTranscriber(
+            locale: secondaryLocale,
+            transcriptionOptions: [.etiquetteReplacements],
+            reportingOptions: [],
+            attributeOptions: attributes
+        )
+        try await ensureAnalyzerAssets(for: [primaryTranscriber, secondaryTranscriber])
+        if cancelFlag.isOn { throw SpeechEngineError.cancelled }
+
+        let file = try AVAudioFile(forReading: url)
+        let analyzer = SpeechAnalyzer(modules: [primaryTranscriber, secondaryTranscriber])
+        await applyContextualStrings(contextualStrings, to: analyzer)
+        let total = Self.clock(duration)
+        await publish(busy: true, text: L10n.text("转写 0:00 / \(total)"))
+
+        let accumulator = BilingualStreamAccumulator()
+        let collectPrimary = Task {
+            for try await result in primaryTranscriber.results {
+                if self.cancelFlag.isOn { break }
+                guard result.isFinal else { continue }
+                let tokens = Self.timedTokens(from: result)
+                let (rendered, lastEnd) = accumulator.appendPrimary(tokens)
+                await self.publish(busy: true, text: L10n.text("转写 \(Self.clock(lastEnd)) / \(total)"))
+                onPartial?(rendered, lastEnd)
+            }
+        }
+        let collectSecondary = Task {
+            for try await result in secondaryTranscriber.results {
+                if self.cancelFlag.isOn { break }
+                guard result.isFinal else { continue }
+                let tokens = Self.timedTokens(from: result)
+                let (rendered, lastEnd) = accumulator.appendSecondary(tokens)
+                await self.publish(busy: true, text: L10n.text("转写 \(Self.clock(lastEnd)) / \(total)"))
+                onPartial?(rendered, lastEnd)
+            }
+        }
+
+        let watchCancel = Task {
+            while !self.cancelFlag.isOn {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if Task.isCancelled { return }
+            }
+            await analyzer.cancelAndFinishNow()
+        }
+
+        do {
+            try await runAnalyzer(analyzer, file: file)
+        } catch {
+            watchCancel.cancel()
+            collectPrimary.cancel()
+            collectSecondary.cancel()
+            await analyzer.cancelAndFinishNow()
+            if cancelFlag.isOn { throw SpeechEngineError.cancelled }
+            throw SpeechEngineError.speechKit(error.localizedDescription)
+        }
+        watchCancel.cancel()
+
+        _ = try? await collectPrimary.value
+        _ = try? await collectSecondary.value
+
+        let finalText = accumulator.renderedText()
+        if cancelFlag.isOn {
+            if finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw SpeechEngineError.cancelled
+            }
+            return finalText
+        }
+        guard !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SpeechEngineError.emptyResult
+        }
+        return finalText
+    }
+
+    @available(macOS 26.0, *)
+    private static func timedTokens(from result: SpeechTranscriber.Result) -> [TimedSpeechToken] {
+        let fallbackStart = CMTimeGetSeconds(result.range.start)
+        let fallbackEnd = CMTimeGetSeconds(result.range.end)
+        var tokens: [TimedSpeechToken] = []
+        for run in result.text.runs {
+            let piece = String(result.text[run.range].characters)
+            let range = run.audioTimeRange
+            let start = range.map { CMTimeGetSeconds($0.start) } ?? fallbackStart
+            let end = range.map { CMTimeGetSeconds($0.end) } ?? fallbackEnd
+            let conf = run.transcriptionConfidence ?? 0.5
+            tokens.append(TimedSpeechToken(text: piece, start: start, end: end, confidence: conf))
+        }
+        if tokens.isEmpty {
+            let full = String(result.text.characters)
+            if !full.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                tokens.append(TimedSpeechToken(text: full, start: fallbackStart, end: fallbackEnd, confidence: 0.5))
+            }
+        }
+        return tokens
+    }
+
+    @available(macOS 26.0, *)
+    private func applyContextualStrings(_ strings: [String], to analyzer: SpeechAnalyzer) async {
+        guard !strings.isEmpty else { return }
+        let context = AnalysisContext()
+        context.contextualStrings = [.general: strings]
+        try? await analyzer.setContext(context)
+    }
+
+    @available(macOS 26.0, *)
     private func makeAnalyzer(transcriber: SpeechTranscriber) async throws -> SpeechAnalyzer {
         guard Self.attachSpeechDetectorToAnalyzer else {
             return SpeechAnalyzer(modules: [transcriber])
@@ -334,14 +611,15 @@ public final class SpeechEngine: ObservableObject {
     }
 
     @available(macOS 26.0, *)
-    private func ensureAnalyzerAssets(for transcriber: SpeechTranscriber) async throws {
-        let status = await AssetInventory.status(forModules: [transcriber])
+    private func ensureAnalyzerAssets(for transcribers: [SpeechTranscriber]) async throws {
+        let status = await AssetInventory.status(forModules: transcribers)
         if status == .unsupported {
-            throw SpeechEngineError.localeUnavailable(transcriber.selectedLocales.first?.identifier ?? "en-US")
+            let id = transcribers.first?.selectedLocales.first?.identifier ?? "en-US"
+            throw SpeechEngineError.localeUnavailable(id)
         }
         if status == .installed { return }
         await publish(busy: true, text: L10n.text("正在下载听写模型（只需一次）…"))
-        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+        if let request = try await AssetInventory.assetInstallationRequest(supporting: transcribers) {
             try await request.downloadAndInstall()
         }
     }
@@ -349,8 +627,24 @@ public final class SpeechEngine: ObservableObject {
     private func recognizeUtterance(
         reader: PCMReader,
         at start: TimeInterval,
-        localeIdentifier: String
+        localeIdentifier: String,
+        contextualStrings: [String]
     ) async throws -> (text: String, seconds: TimeInterval) {
+        let result = try await recognizeUtteranceResult(
+            reader: reader,
+            at: start,
+            localeIdentifier: localeIdentifier,
+            contextualStrings: contextualStrings
+        )
+        return (result.text, result.seconds)
+    }
+
+    private func recognizeUtteranceResult(
+        reader: PCMReader,
+        at start: TimeInterval,
+        localeIdentifier: String,
+        contextualStrings: [String]
+    ) async throws -> (text: String, seconds: TimeInterval, tokens: [TimedSpeechToken]) {
         try await withCheckedThrowingContinuation { continuation in
             Task { @MainActor in
                 let recognizer: SFSpeechRecognizer
@@ -365,11 +659,14 @@ public final class SpeechEngine: ObservableObject {
                 request.shouldReportPartialResults = true
                 request.requiresOnDeviceRecognition = true
                 request.taskHint = .dictation
+                if !contextualStrings.isEmpty {
+                    request.contextualStrings = contextualStrings
+                }
                 if #available(macOS 14.0, *) {
                     request.addsPunctuation = true
                 }
 
-                let box = UtteranceBox()
+                let box = UtteranceBox(offset: start)
                 let gate = ResumeGate()
                 let stop = StopFlag()
                 let cancelFlag = self.cancelFlag
@@ -380,7 +677,7 @@ public final class SpeechEngine: ObservableObject {
                         box.update(result, sampleRate: PCMReader.targetRate)
                         if result.isFinal {
                             stop.on()
-                            gate.go { continuation.resume(returning: box.snapshot()) }
+                            gate.go { continuation.resume(returning: box.fullSnapshot()) }
                         }
                     }
                     if let error {
@@ -389,14 +686,14 @@ public final class SpeechEngine: ObservableObject {
                             if box.text.isEmpty {
                                 continuation.resume(throwing: error)
                             } else {
-                                continuation.resume(returning: box.snapshot())
+                                continuation.resume(returning: box.fullSnapshot())
                             }
                         }
                         return
                     }
                     if result == nil {
                         stop.on()
-                        gate.go { continuation.resume(returning: box.snapshot()) }
+                        gate.go { continuation.resume(returning: box.fullSnapshot()) }
                     }
                 }
                 self.activeTask = task
@@ -409,7 +706,7 @@ public final class SpeechEngine: ObservableObject {
                         task.cancel()
                         request.endAudio()
                     }
-                    gate.go { continuation.resume(returning: ("", 0)) }
+                    gate.go { continuation.resume(returning: ("", 0, [])) }
                 }
 
                 Task.detached {
@@ -431,7 +728,7 @@ public final class SpeechEngine: ObservableObject {
                         stop.on()
                         if box.text.isEmpty, !box.isFinal {
                             await MainActor.run { task.cancel() }
-                            gate.go { continuation.resume(returning: ("", 0)) }
+                            gate.go { continuation.resume(returning: ("", 0, [])) }
                             return
                         }
                         request.endAudio()
@@ -444,7 +741,7 @@ public final class SpeechEngine: ObservableObject {
                         if cancelFlag.isOn || box.isFinal { break }
                         try? await Task.sleep(nanoseconds: 300_000_000)
                     }
-                    gate.go { continuation.resume(returning: box.snapshot()) }
+                    gate.go { continuation.resume(returning: box.fullSnapshot()) }
                 }
             }
         }
@@ -464,11 +761,60 @@ public final class SpeechEngine: ObservableObject {
     }
 }
 
+private final class BilingualStreamAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var primaryTokens: [TimedSpeechToken] = []
+    private var secondaryTokens: [TimedSpeechToken] = []
+    private var lastEnd: TimeInterval = 0
+
+    func appendPrimary(_ tokens: [TimedSpeechToken]) -> (String, TimeInterval) {
+        append(tokens, isPrimary: true)
+    }
+
+    func appendSecondary(_ tokens: [TimedSpeechToken]) -> (String, TimeInterval) {
+        append(tokens, isPrimary: false)
+    }
+
+    private func append(_ tokens: [TimedSpeechToken], isPrimary: Bool) -> (String, TimeInterval) {
+        lock.lock()
+        if isPrimary {
+            primaryTokens.append(contentsOf: tokens)
+        } else {
+            secondaryTokens.append(contentsOf: tokens)
+        }
+        if let end = tokens.map(\.end).max(), end.isFinite {
+            lastEnd = max(lastEnd, end)
+        }
+        let primarySnapshot = primaryTokens
+        let secondarySnapshot = secondaryTokens
+        let end = lastEnd
+        lock.unlock()
+        let merged = BilingualTranscriptMerger.merge(primary: primarySnapshot, secondary: secondarySnapshot)
+        let rendered = BilingualTranscriptMerger.render(merged)
+        return (rendered, end)
+    }
+
+    func renderedText() -> String {
+        lock.lock()
+        let primarySnapshot = primaryTokens
+        let secondarySnapshot = secondaryTokens
+        lock.unlock()
+        let merged = BilingualTranscriptMerger.merge(primary: primarySnapshot, secondary: secondarySnapshot)
+        return BilingualTranscriptMerger.render(merged)
+    }
+}
+
 private final class UtteranceBox: @unchecked Sendable {
     private let lock = NSLock()
+    private let offset: TimeInterval
     private var _text = ""
     private var _seconds: TimeInterval = 0
+    private var _tokens: [TimedSpeechToken] = []
     private var _final = false
+
+    init(offset: TimeInterval = 0) {
+        self.offset = offset
+    }
 
     var isFinal: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -483,7 +829,8 @@ private final class UtteranceBox: @unchecked Sendable {
     func update(_ result: SFSpeechRecognitionResult, sampleRate: Double) {
         let text = result.bestTranscription.formattedString
         var seconds: TimeInterval = 0
-        if let last = result.bestTranscription.segments.last {
+        let segments = result.bestTranscription.segments
+        if let last = segments.last {
             let end = last.timestamp + last.duration
             if end > 0.12 { seconds = end }
         }
@@ -491,18 +838,29 @@ private final class UtteranceBox: @unchecked Sendable {
             let words = text.split { $0.isWhitespace || $0.isNewline }.count
             seconds = max(0.45, Double(words) / 2.5)
         }
+        let tokens = segments.map { segment in
+            TimedSpeechToken(
+                text: segment.substring,
+                start: offset + segment.timestamp,
+                end: offset + segment.timestamp + segment.duration,
+                confidence: Double(segment.confidence)
+            )
+        }
         lock.lock()
-        if text.count >= _text.count { _text = text }
+        if text.count >= _text.count {
+            _text = text
+            _tokens = tokens
+        }
         if seconds > _seconds { _seconds = seconds }
         if result.isFinal { _final = true }
         lock.unlock()
         _ = sampleRate
     }
 
-    func snapshot() -> (text: String, seconds: TimeInterval) {
+    func fullSnapshot() -> (text: String, seconds: TimeInterval, tokens: [TimedSpeechToken]) {
         lock.lock(); defer { lock.unlock() }
         _final = true
-        return (_text, _seconds)
+        return (_text, _seconds, _tokens)
     }
 }
 
@@ -550,7 +908,8 @@ public enum SpeechEngineError: LocalizedError {
         case .notAuthorized:
             return L10n.text("未授权语音识别。请在系统设置 → 隐私与安全性 → 语音识别中允许「求索」。")
         case .localeUnavailable(let id):
-            return L10n.text("系统没有安装 \(id) 的离线语音包。打开系统设置 → 键盘 → 听写，下载 English（United States）。")
+            let name = Self.localizedLocaleName(id)
+            return L10n.text("系统没有安装 \(name) 的离线语音包。请打开系统设置 → 键盘 → 听写，下载对应语言。")
         case .emptyResult:
             return L10n.text("没有识别到语音。请确认麦克风有声音后再转写。")
         case .invalidAudio(let message):
@@ -559,6 +918,23 @@ public enum SpeechEngineError: LocalizedError {
             return message
         case .cancelled:
             return L10n.text("已停止转写。")
+        }
+    }
+
+    private static func localizedLocaleName(_ identifier: String) -> String {
+        switch identifier {
+        case "en-US", "en_US":
+            return L10n.text("英语")
+        case "zh-CN", "zh_CN", "zh-Hans", "zh-Hans-CN":
+            return L10n.text("中文（普通话）")
+        case "zh-HK", "zh_HK", "yue-CN", "yue_CN":
+            return L10n.text("粤语")
+        case "zh-en":
+            return L10n.text("中英混合（普通话 + 英语）")
+        case "yue-en":
+            return L10n.text("中英混合（粤语 + 英语）")
+        default:
+            return identifier
         }
     }
 }

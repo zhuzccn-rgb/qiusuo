@@ -822,9 +822,13 @@ final class AppState: ObservableObject {
         do {
             var copy = current
             copy.duration = max(PCMReader.duration(of: url), current.duration)
+            let contextTerms = ([current.subject] + LectureTags.list(current.tags))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
             copy.transcript = try await speech.transcribe(
                 file: url,
                 localeIdentifier: settings.speechLocale,
+                contextualStrings: contextTerms,
                 onPartial: { [weak self] text, _ in
                     Task { @MainActor in
                         self?.applyPartialTranscript(id: current.id, text: text)
